@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import warnings
 from pathlib import Path
 
 import pytest
@@ -443,3 +444,58 @@ class TestDBCSaveSafety:
         dbc2 = DBCFile(output).load()
         assert len(dbc2.records) == 2
         assert dbc2.query(field_0=1)[0].get("field_2") == 10
+
+
+def _create_spell_dbc(tmp_path: Path, name: str = "Spell.dbc") -> tuple[Path, list[FieldDef]]:
+    """创建含 SpellIconID 字段的单记录最小 DBC，供除零告警测试使用."""
+    path = tmp_path / name
+    header = b"WDBC" + struct.pack("<4I", 1, 2, 8, 1)
+    path.write_bytes(header + struct.pack("<2I", 1, 100) + b"\x00")
+    return path, [FieldDef("ID", "uint32", 0), FieldDef("SpellIconID", "uint32", 4)]
+
+
+class TestZeroRefWarnings:
+    """除零雷区字段写 0 仅告警不门禁（2026-11-23 客户端崩溃复盘）."""
+
+    def test_add_explicit_zero_warns(self, tmp_path: Path):
+        path, schema = _create_spell_dbc(tmp_path)
+        dbc = DBCFile(path, schema=schema).load()
+        with pytest.warns(UserWarning, match="SpellIconID"):
+            dbc.add(ID=2, SpellIconID=0)
+
+    def test_add_omitted_field_warns(self, tmp_path: Path):
+        """add() 未指定的雷区字段按零填充语义视同写 0，同样告警."""
+        path, schema = _create_spell_dbc(tmp_path)
+        dbc = DBCFile(path, schema=schema).load()
+        with pytest.warns(UserWarning, match="SpellIconID"):
+            dbc.add(ID=2)
+
+    def test_add_nonzero_no_warn(self, tmp_path: Path):
+        path, schema = _create_spell_dbc(tmp_path)
+        dbc = DBCFile(path, schema=schema).load()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            dbc.add(ID=2, SpellIconID=17130)
+
+    def test_edit_explicit_zero_warns(self, tmp_path: Path):
+        path, schema = _create_spell_dbc(tmp_path)
+        dbc = DBCFile(path, schema=schema).load()
+        record = dbc.get(ID=1)
+        with pytest.warns(UserWarning, match="SpellIconID"):
+            dbc.edit(record, SpellIconID=0)
+
+    def test_edit_nonzero_no_warn(self, tmp_path: Path):
+        path, schema = _create_spell_dbc(tmp_path)
+        dbc = DBCFile(path, schema=schema).load()
+        record = dbc.get(ID=1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            dbc.edit(record, SpellIconID=200)
+
+    def test_non_trap_dbc_no_warn(self, tmp_path: Path):
+        """同名字段出现在非雷区 DBC（Foo.dbc）写 0 不告警."""
+        path, schema = _create_spell_dbc(tmp_path, name="Foo.dbc")
+        dbc = DBCFile(path, schema=schema).load()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            dbc.add(ID=2, SpellIconID=0)

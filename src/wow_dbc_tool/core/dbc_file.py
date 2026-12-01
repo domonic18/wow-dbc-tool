@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,32 @@ OPERATORS: dict[str, Any] = {
     "lte": lambda a, b: a is not None and b is not None and a <= b,
     "contains": lambda a, b: b is not None and str(b) in str(a),
 }
+
+# 客户端除零雷区字段（DBC 名 → 字段集）：写入 0 会让客户端在图标/模型
+# 解析路径触发 #132 INT_DIVIDE_BY_ZERO（2026-11-23 测试服崩溃复盘：
+# SpellIcon.dbc / ItemDisplayInfo.dbc 引用悬空）。本工具不设门禁（保持
+# 对半成品数据的可用性），仅在写入时发 warnings 警告；硬门禁由上层
+# （acore-resouces 预检 / 构建校验）负责。
+ZERO_REF_WARNING_FIELDS: dict[str, frozenset[str]] = {
+    "Spell": frozenset({"SpellIconID"}),
+    "Item": frozenset({"DisplayInfoID"}),
+    "CreatureDisplayInfo": frozenset({"CreatureModelScale"}),
+    "CreatureModelData": frozenset({"ModelScale"}),
+}
+
+
+def _warn_zero_ref_fields(dbc_name: str, written: dict[str, Any]) -> None:
+    """对将写入 0 的雷区字段发 UserWarning（不拦截）。"""
+    dangerous = ZERO_REF_WARNING_FIELDS.get(dbc_name)
+    if not dangerous:
+        return
+    for field_name, value in written.items():
+        if field_name in dangerous and value == 0:
+            warnings.warn(
+                f"{dbc_name}.dbc 的 {field_name} 将写入 0：客户端解析引用为 0 "
+                "的记录时有 #132 除零崩溃风险，请确认数据源是否缺失该字段",
+                stacklevel=3,
+            )
 
 
 class DBCFile:
@@ -153,6 +180,7 @@ class DBCFile:
         Returns:
             修改后的记录
         """
+        _warn_zero_ref_fields(self.path.stem, changes)
         for field_name, value in changes.items():
             record.set(field_name, value)
         self._modified = True
@@ -195,7 +223,13 @@ class DBCFile:
         assert self._schema is not None
         record = DBCRecord(raw, self._schema, self._string_block)
 
-        # 设置字段值
+        # 设置字段值；未指定的雷区字段按零填充语义视同写 0，一并告警
+        dbc_name = self.path.stem
+        dangerous = ZERO_REF_WARNING_FIELDS.get(dbc_name)
+        if dangerous:
+            written = dict.fromkeys(dangerous, 0)
+            written.update(values)
+            _warn_zero_ref_fields(dbc_name, written)
         for field_name, value in values.items():
             record.set(field_name, value)
 
@@ -366,9 +400,7 @@ class DBCFile:
             field_name, op = key, "eq"
 
         if op not in OPERATORS:
-            raise DBCQueryError(
-                f"不支持的操作符: {op!r}. " f"支持的操作符: {list(OPERATORS.keys())}"
-            )
+            raise DBCQueryError(f"不支持的操作符: {op!r}. 支持的操作符: {list(OPERATORS.keys())}")
 
         op_func = OPERATORS[op]
         result: list[DBCRecord] = []
@@ -387,6 +419,4 @@ class DBCFile:
     def __repr__(self) -> str:
         if self.header is None:
             return f"DBCFile({self.path}, not loaded)"
-        return (
-            f"DBCFile({self.path}, " f"records={len(self.records)}, " f"modified={self._modified})"
-        )
+        return f"DBCFile({self.path}, records={len(self.records)}, modified={self._modified})"
